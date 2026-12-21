@@ -11,11 +11,12 @@ from telegram.error import BadRequest
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
-from .core import (NO_PREVIEW, parse_hhmm, publish_text, run_news_check, schedule_daily_rates,
-                   schedule_news_job, svc, verify_sources_report)
+from .alerts import (THRESHOLD_MAX, THRESHOLD_MIN, alerts_enabled, set_threshold, threshold)
+from .core import (NO_PREVIEW, parse_hhmm, publish_rates_card, publish_text, rate_base, run_news_check,
+                   schedule_daily_rates, schedule_news_job, svc, verify_sources_report)
 from .feeds import validate_rss_url
 from .formatting import escape_html
-from .market import build_inflation_post, build_rates_post
+from .market import COUNTRIES, build_inflation_post, build_rates_post, money
 
 INTERVAL_CHOICES = {600: "10 хв", 1800: "30 хв", 3600: "1 год",
                     10800: "3 год", 21600: "6 год", 43200: "12 год"}
@@ -56,6 +57,7 @@ def screen_menu(s):
         [("⏱ Інтервал", "interval"), pause],
         [("🔄 Перевірити зараз", "check_now"), ("🕵️ Перевірити джерела", "verify_sources")],
         [("💵 Курси", "rates"), ("📈 Інфляція", "inflation")],
+        [("🔔 Алерти", "alerts")],
         [("📰 Останні новини", "latest"), ("❓ Довідка", "help")],
     ])
 
@@ -132,7 +134,7 @@ def screen_rates(s, note=""):
     status = f"✅ щодня о {s.daily_rates_time} ({s.cfg.timezone})" if s.daily_rates_enabled else "❌ вимкнено"
     text = (
         f"{note}💵 <b>Курси валют</b>\n\n"
-        f"Пост: курси USD до валют LatAm + долари Аргентини (oficial, blue, MEP, CCL, tarjeta).\n\n"
+        f"Ранкова картка: долар і USDT в Аргентині, Венесуелі, Мексиці та Колумбії.\n\n"
         f"🗓 Автопублікація в канал: {status}\n"
         f"Змінити час: /setratestime ГГ:ХХ"
     )
@@ -143,6 +145,20 @@ def screen_rates(s, note=""):
         [(toggle, "daily_toggle")],
         BACK,
     ])
+
+
+def screen_alerts(s, note=""):
+    lines = [f"{note}🔔 <b>Алерти за курсом</b>", "",
+             f"Стан: {'✅ увімкнено' if alerts_enabled(s.db) else '❌ вимкнено'}", ""]
+    for c in COUNTRIES:
+        base = rate_base(s.db, c.code)
+        last = f" · відлік від {money(c, base['value'])}" if base else ""
+        lines.append(f"{c.flag} {c.code}: від {threshold(s.db, c.code):g}%{last}")
+    lines += ["", "Перевірка кожні 10 хв, не частіше 1 алерту на 3 години для країни. "
+                  "З 04:00 до 12:00 UTC і за годину до картки бот мовчить.",
+              "", "Змінити поріг: /setalert AR 2.5"]
+    toggle = "🔕 Вимкнути алерти" if alerts_enabled(s.db) else "🔔 Увімкнути алерти"
+    return "\n".join(lines), _kb([[(toggle, "alerts_toggle")], BACK])
 
 
 def screen_inflation(s, note=""):
@@ -167,9 +183,11 @@ HELP_TEXT = (
     "🕵️ Перевірити джерела — скільки новин реально віддає кожне джерело\n"
     "💵 Курси — перегляд/публікація курсів, щоденний автопост\n"
     "📈 Інфляція — перегляд/публікація інфляції по країнах\n"
+    "🔔 Алерти — пости при помітному русі курсу, пороги\n"
     "📰 Останні новини — що вже опубліковано\n\n"
     "<b>Команди:</b> /stats /sources /addsource /latest /check /verifysources "
     "/rates /inflation /pause /resume /setinterval [год] /setratestime ГГ:ХХ "
+    "/alerts /setalert [країна] [відсоток] "
     "/clearstats /ping /restart /cancel"
 )
 
@@ -264,9 +282,11 @@ async def act_preview(update, context, kind):
 
 async def act_publish(update, context, kind):
     s = svc(context)
-    builder = build_rates_post if kind == "rates" else build_inflation_post
-    post = await builder(s.http, s.cfg.channel_link, s.cfg.channel_name)
-    ok = bool(post) and await publish_text(context.bot, s, post)
+    if kind == "rates":
+        ok, _ = await publish_rates_card(context.bot, s)
+    else:
+        post = await build_inflation_post(s.http, s.cfg.channel_link, s.cfg.channel_name)
+        ok = bool(post) and await publish_text(context.bot, s, post)
     await send_new(update, "✅ Опубліковано в канал!" if ok else "⚠️ Не вдалося опублікувати. Спробуй пізніше.",
                    _kb([BACK]))
 
@@ -305,7 +325,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     simple_screens = {
         "menu": screen_menu, "stats": screen_stats, "sources": screen_sources,
         "interval": screen_interval, "latest": screen_latest,
-        "rates": screen_rates, "inflation": screen_inflation,
+        "rates": screen_rates, "inflation": screen_inflation, "alerts": screen_alerts,
     }
     if action in simple_screens:
         context.user_data.pop("awaiting", None)
@@ -342,6 +362,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await act_preview(update, context, "inflation")
     elif action == "infl_publish":
         await act_publish(update, context, "inflation")
+    elif action == "alerts_toggle":
+        s.db.set("alerts_enabled", not alerts_enabled(s.db))
+        await show(update, *screen_alerts(s))
     elif action == "daily_toggle":
         s.db.set("daily_rates_enabled", not s.daily_rates_enabled)
         schedule_daily_rates(context.application)
@@ -436,6 +459,22 @@ async def cmd_setratestime(update, context):
     await show(update, *screen_rates(s, "✅ Час щоденного поста оновлено!\n\n"))
 
 
+async def cmd_setalert(update, context):
+    s = svc(context)
+    codes = [c.code for c in COUNTRIES]
+    try:
+        code = context.args[0].upper()
+        percent = float(context.args[1].replace(",", ".").rstrip("%"))
+    except (IndexError, ValueError):
+        code, percent = None, 0
+    if code not in codes or not THRESHOLD_MIN <= percent <= THRESHOLD_MAX:
+        await show(update, f"❌ Використовуй: /setalert AR 2.5\nКраїни: {', '.join(codes)}. "
+                           f"Відсоток: від {THRESHOLD_MIN:g} до {THRESHOLD_MAX:g}.")
+        return
+    set_threshold(s.db, code, percent)
+    await show(update, *screen_alerts(s, "✅ Поріг оновлено!\n\n"))
+
+
 async def cmd_clearstats(update, context):
     # Історію опублікованих новин НЕ чистимо — інакше бот повторно опублікує старі новини
     svc(context).db.reset_stats()
@@ -483,6 +522,8 @@ def register_handlers(app: Application, admin_id):
         "inflation": cmd_inflation,
         "setinterval": cmd_setinterval,
         "setratestime": cmd_setratestime,
+        "alerts": _screen_command(screen_alerts),
+        "setalert": cmd_setalert,
         "clearstats": cmd_clearstats,
         "restart": cmd_restart,
     }

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -14,7 +14,7 @@ from telegram.error import BadRequest, TelegramError
 from .config import Config
 from .feeds import build_candidates, fetch_many, select_round_robin
 from .formatting import escape_html, format_post
-from .market import build_rates_post
+from .market import COUNTRIES, fetch_snapshot, format_rates_card, tracked_quote, visible_quotes
 from .storage import FAIL_ALERT_THRESHOLD, Storage
 
 DEFAULT_INTERVAL = 10800   # 3 години
@@ -187,6 +187,42 @@ async def verify_sources_report(s):
 
 
 # ============================================================
+# 💵 КАРТКА З КУРСАМИ
+# ============================================================
+
+def rate_base(db, code):
+    """Останній опублікований курс країни {"value", "day"} — від нього рахуються алерти."""
+    return db.get(f"rate_base:{code}")
+
+
+def save_rate_base(db, code, quote):
+    db.set(f"rate_base:{code}", {"value": quote.value, "day": quote.day.isoformat()})
+
+
+async def publish_rates_card(bot, s):
+    """Повертає (чи опубліковано, знімок курсів)."""
+    snapshot = await fetch_snapshot(s.http)
+    post = format_rates_card(snapshot, s.cfg.channel_link, s.cfg.channel_name)
+    if not post or not await publish_text(bot, s, post):
+        return False, snapshot
+    for country in COUNTRIES:
+        quote = tracked_quote(country.code, visible_quotes(snapshot.quotes[country.code]))
+        if quote:
+            save_rate_base(s.db, country.code, quote)
+    return True, snapshot
+
+
+def time_to_next_card(s, now):
+    """Скільки лишилося до щоденної картки, або None, якщо вона вимкнена."""
+    hhmm = parse_hhmm(s.daily_rates_time)
+    if not s.daily_rates_enabled or not hhmm:
+        return None
+    local = now.astimezone(ZoneInfo(s.cfg.timezone))
+    card = local.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)
+    return card - local if card > local else card + timedelta(days=1) - local
+
+
+# ============================================================
 # ⏰ ПЛАНУВАЛЬНИК
 # ============================================================
 
@@ -202,9 +238,12 @@ async def daily_rates_job(context):
     if s.paused:
         logging.info("⏸ Бот на паузі, щоденний пост з курсами пропущено")
         return
-    post = await build_rates_post(s.http, s.cfg.channel_link, s.cfg.channel_name)
-    if not post or not await publish_text(context.bot, s, post):
-        await notify_admin(context.bot, s, "⚠️ Не вдалося опублікувати щоденний пост з курсами валют.")
+    ok, snapshot = await publish_rates_card(context.bot, s)
+    if not ok:
+        await notify_admin(context.bot, s, "⚠️ Не вдалося опублікувати ранкову картку з курсами.")
+    elif snapshot.missing:
+        await notify_admin(context.bot, s, "⚠️ Ранкова картка вийшла без частини даних:\n• "
+                           + "\n• ".join(snapshot.missing))
 
 
 def schedule_news_job(app, first=10):

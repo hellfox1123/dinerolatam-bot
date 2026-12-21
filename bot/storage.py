@@ -6,9 +6,10 @@ import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
+RATE_HISTORY_DAYS = 180     # скільки днів зберігаємо рух курсів (для графіків)
 HISTORY_MAX = 2000         # скільки останніх опублікованих новин зберігаємо
 FAIL_ALERT_THRESHOLD = 5   # після скількох невдалих перевірок поспіль сповіщати адміна
 
@@ -32,6 +33,13 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_url_key ON history(url_key);
 CREATE INDEX IF NOT EXISTS idx_history_title_key ON history(title_key);
+CREATE TABLE IF NOT EXISTS rates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    country TEXT NOT NULL,
+    value REAL NOT NULL,
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rates_country ON rates(country, id);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -188,6 +196,20 @@ class Storage:
 
     def history_count(self):
         return self.conn.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+
+    # ---------- 💵 Рух курсів ----------
+
+    def add_rate(self, country, value, now):
+        """Записує курс, лише якщо він змінився від попереднього запису."""
+        row = self.conn.execute(
+            "SELECT value FROM rates WHERE country = ? ORDER BY id DESC LIMIT 1", (country,)).fetchone()
+        if row and row["value"] == value:
+            return
+        with self.conn:
+            self.conn.execute("INSERT INTO rates(country, value, recorded_at) VALUES(?, ?, ?)",
+                              (country, value, now.isoformat(timespec="seconds")))
+            self.conn.execute("DELETE FROM rates WHERE recorded_at < ?",
+                              ((now - timedelta(days=RATE_HISTORY_DAYS)).isoformat(timespec="seconds"),))
 
     # ---------- 🔁 Перший запуск / міграція зі старих JSON-файлів v6 ----------
 

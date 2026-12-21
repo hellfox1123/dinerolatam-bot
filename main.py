@@ -7,6 +7,7 @@
 #   formatting.py — фільтр, емодзі, хештеги, формат поста
 #   market.py     — курси валют, долари Аргентини, інфляція
 #   core.py       — перевірка новин, публікація, планувальник
+#   alerts.py     — алерти при русі курсу
 #   handlers.py   — меню на кнопках і команди
 #
 # Запуск:            python main.py
@@ -24,6 +25,7 @@ from telegram import Update
 from telegram.ext import AIORateLimiter, Application
 
 from bot import __version__
+from bot.alerts import schedule_alerts
 from bot.config import PROJECT_DIR, load_config
 from bot.core import Services, schedule_daily_rates, schedule_news_job
 from bot.feeds import build_candidates, fetch_many, new_http_client, normalize_url, select_round_robin, title_key
@@ -62,6 +64,7 @@ def run_bot():
         s = app.bot_data["svc"]
         schedule_news_job(app)
         schedule_daily_rates(app)
+        schedule_alerts(app)
         logging.info(f"✅ Бот запущено! Канал: {cfg.channel} · джерел: {len(db.list_sources())} · "
                      f"історія: {db.history_count()} · інтервал: {s.interval // 60} хв · "
                      f"пауза: {s.paused} · щоденні курси: "

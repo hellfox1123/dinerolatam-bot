@@ -2,8 +2,8 @@
 
 Telegram-бот, що публікує фінансові новини Латинської Америки в канал
 [Dinero Latam](https://t.me/dinerolatam): збирає RSS, фільтрує фінансові новини,
-форматує пости, публікує курси валют (включно з dólar blue/MEP/CCL в Аргентині)
-та інфляцію. Керування — через меню на inline-кнопках у приватному чаті з ботом.
+форматує пости, щодня о 13:00 UTC публікує картку з курсом долара й USDT в Аргентині,
+Венесуелі, Мексиці та Колумбії, а також інфляцію. Керування — через меню на inline-кнопках у приватному чаті з ботом.
 
 ## Локальний запуск
 
@@ -48,8 +48,9 @@ copy .env.example .env      # заповни TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNE
 | `bot/storage.py` | SQLite: джерела, історія, налаштування, статистика; міграція з JSON v6 |
 | `bot/feeds.py` | завантаження RSS, дедуплікація, вибір новин по колу між джерелами |
 | `bot/formatting.py` | фільтр фінансових новин, емодзі, хештеги, формат поста |
-| `bot/market.py` | курси (open.er-api.com, dolarapi.com), інфляція (World Bank) |
+| `bot/market.py` | курси (dolarapi.com, bitso.com, datos.gov.co), USDT (criptoya.com), ранкова картка, інфляція (World Bank) |
 | `bot/core.py` | перевірка новин, публікація, планувальник |
+| `bot/alerts.py` | алерти при русі курсу: кожні 10 хв, пороги за країнами |
 | `bot/handlers.py` | меню та команди |
 | `rss_sources.json` | початковий список джерел (використовується лише при першому запуску) |
 
@@ -57,4 +58,4 @@ copy .env.example .env      # заповни TELEGRAM_BOT_TOKEN, TELEGRAM_CHANNE
 
 `/menu` · `/stats` · `/sources` · `/addsource` · `/latest` · `/check` · `/verifysources` ·
 `/rates` · `/inflation` · `/pause` · `/resume` · `/setinterval [год]` ·
-`/setratestime ГГ:ХХ` · `/clearstats` · `/ping` · `/restart` · `/cancel`
+`/setratestime ГГ:ХХ` · `/alerts` · `/setalert AR 2.5` · `/clearstats` · `/ping` · `/restart` · `/cancel`

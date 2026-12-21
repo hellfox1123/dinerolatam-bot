@@ -78,8 +78,8 @@ def load_config(require_telegram=True):
         data_dir=data_dir,
         on_railway_without_volume=no_volume,
         max_desc_chars=int(os.environ.get("MAX_DESC_CHARS", "600")),
-        timezone=os.environ.get("BOT_TIMEZONE", "America/Mexico_City"),
-        daily_rates_time=os.environ.get("DAILY_RATES_TIME", "09:00"),
+        timezone=os.environ.get("BOT_TIMEZONE", "UTC"),
+        daily_rates_time=os.environ.get("DAILY_RATES_TIME", "13:00"),
         daily_rates_enabled=_env_bool("DAILY_RATES_ENABLED", True),
         max_news_age_hours=int(os.environ.get("MAX_NEWS_AGE_HOURS", "24")),
     )
