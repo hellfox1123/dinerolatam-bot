@@ -1,14 +1,10 @@
+import json
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
-from bot.feeds import Candidate, build_candidates, normalize_url, select_round_robin, title_key
+from bot.feeds import build_candidates, normalize_url, title_key
 from bot.storage import Source, Storage
-
-
-def _candidate(source_id, n, hours_ago, tkey=None):
-    published = datetime(2026, 1, 1, tzinfo=timezone.utc) - timedelta(hours=hours_ago)
-    return Candidate(source_id, f"S{source_id}", f"t{n}", f"https://x/{n}", "", None, published,
-                     f"k{n}", tkey if tkey is not None else f"t{n}")
 
 
 def test_normalize_url_strips_tracking_and_fragment():
@@ -20,28 +16,6 @@ def test_normalize_url_strips_tracking_and_fragment():
 def test_title_key_ignores_case_accents_and_punctuation():
     assert title_key("El dólar sube: récord histórico!") == title_key("el dolar sube record historico")
     assert title_key("Corto") == ""
-
-
-def test_round_robin_gives_every_source_a_chance():
-    first = [_candidate(1, i, i) for i in range(10)]
-    second = [_candidate(2, 100 + i, i) for i in range(2)]
-    picked = select_round_robin([first, second], limit=4)
-    assert {c.source_id for c in picked} == {1, 2}
-    assert sum(c.source_id == 2 for c in picked) == 2
-    # публікуємо від старішої до новішої
-    assert [c.published for c in picked] == sorted(c.published for c in picked)
-
-
-def test_round_robin_prefers_freshest_sources_when_many():
-    # 6 джерел, ліміт 3: мають виграти джерела зі свіжішими новинами, а не перші в списку
-    per_source = [[_candidate(src, src, hours_ago=10 - src)] for src in range(1, 7)]
-    picked = select_round_robin(per_source, limit=3)
-    assert {c.source_id for c in picked} == {4, 5, 6}
-
-
-def test_round_robin_skips_same_story_from_two_sources():
-    picked = select_round_robin([[_candidate(1, 1, 0, "same")], [_candidate(2, 2, 0, "same")]])
-    assert len(picked) == 1
 
 
 def test_build_candidates_filters_old_published_and_non_financial():
@@ -59,21 +33,45 @@ def test_build_candidates_filters_old_published_and_non_financial():
         entry(4, "El banco central sube la tasa de interés", 2),  # вже опублікована
     ]
     published = {normalize_url("https://x/4")}
-    result = build_candidates(Source(1, "u", "S", 0, False), entries,
+    result = build_candidates(Source(1, "u", "S", 0, False, "MX"), entries,
                               lambda u, t: u in published, max_age_hours=24, now=now)
-    assert [c.link for c in result] == ["https://x/1"]
+    assert [(c.link, c.country) for c in result] == [("https://x/1", "MX")]
 
 
 def test_storage_dedup_and_fail_alert(tmp_path):
     db = Storage(tmp_path / "t.db")
     db.add_source("https://a/rss", "A")
     src = db.list_sources()[0]
-    alerts = [db.record_source_result(src.id, False) for _ in range(6)]
-    assert alerts == [False, False, False, False, True, False]
+    alerts = [db.record_source_result(src.id, False) for _ in range(4)]
+    assert alerts == [False, False, True, False]
     assert db.record_source_result(src.id, True) is False
 
     db.add_history("https://a/1", "k1", "Titulo", "t1", "A")
     assert db.is_published("k1", "zzz")
     assert db.is_published("other", "t1")
     assert not db.is_published("other", "")
+    db.close()
+
+
+def test_sources_are_migrated_once_in_an_old_database(tmp_path):
+    # База до появи країн: без колонки country, зі старим набором джерел
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("""CREATE TABLE sources (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL, fail_streak INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0,
+        added_at TEXT NOT NULL);
+        INSERT INTO sources(url, name, added_at) VALUES ('https://keep', 'K', ''), ('https://drop', 'D', ''),
+        ('https://admin', 'Mine', '');""")
+    old.close()
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps({"version": 2, "retired": ["https://drop"], "sources": [
+        {"url": "https://keep", "name": "K", "country": "AR"},
+        {"url": "https://new", "name": "N", "country": "VE"}]}), encoding="utf-8")
+    db = Storage(path)
+    db.sync_sources(seed)
+    assert {s.url: s.country for s in db.list_sources()} == {"https://keep": "AR", "https://admin": "",
+                                                            "https://new": "VE"}
+    db.remove_source(next(s.id for s in db.list_sources() if s.url == "https://new"))
+    db.sync_sources(seed)      # видалене адміном не повертається
+    assert len(db.list_sources()) == 2
     db.close()

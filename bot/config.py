@@ -22,11 +22,14 @@ class Config:
     channel_name: str
     data_dir: Path
     on_railway_without_volume: bool
-    max_desc_chars: int
     timezone: str
     daily_rates_time: str
     daily_rates_enabled: bool
     max_news_age_hours: int
+    news_time: str
+    summary_time: str
+    news_model: str
+    anthropic_key: str
 
 
 def _env_bool(name, default):
@@ -77,9 +80,12 @@ def load_config(require_telegram=True):
         channel_name=os.environ.get("CHANNEL_NAME", "Dinero Latam"),
         data_dir=data_dir,
         on_railway_without_volume=no_volume,
-        max_desc_chars=int(os.environ.get("MAX_DESC_CHARS", "600")),
         timezone=os.environ.get("BOT_TIMEZONE", "UTC"),
         daily_rates_time=os.environ.get("DAILY_RATES_TIME", "13:00"),
         daily_rates_enabled=_env_bool("DAILY_RATES_ENABLED", True),
         max_news_age_hours=int(os.environ.get("MAX_NEWS_AGE_HOURS", "24")),
+        news_time=os.environ.get("NEWS_TIME", "17:00"),
+        summary_time=os.environ.get("SUMMARY_TIME", "23:00"),
+        news_model=os.environ.get("NEWS_MODEL", "claude-haiku-5-5"),
+        anthropic_key=os.environ.get("ANTHROPIC_API_KEY", "").strip(),
     )

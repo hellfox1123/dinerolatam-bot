@@ -11,7 +11,8 @@ from urllib.parse import urlparse
 
 RATE_HISTORY_DAYS = 180     # скільки днів зберігаємо рух курсів (для графіків)
 HISTORY_MAX = 2000         # скільки останніх опублікованих новин зберігаємо
-FAIL_ALERT_THRESHOLD = 5   # після скількох невдалих перевірок поспіль сповіщати адміна
+FAIL_ALERT_THRESHOLD = 3   # після скількох невдалих перевірок поспіль (вони раз на день) сповіщати адміна
+RATE_GAP = timedelta(hours=2)   # довша перерва в даних — порівнювати курс «з учора» вже не можна
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS sources (
     name TEXT NOT NULL,
     fail_streak INTEGER NOT NULL DEFAULT 0,
     alerted INTEGER NOT NULL DEFAULT 0,
-    added_at TEXT NOT NULL
+    added_at TEXT NOT NULL,
+    country TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,17 +50,12 @@ CREATE TABLE IF NOT EXISTS settings (
 
 # Відомі назви джерел — використовуються, коли назва не задана явно
 _KNOWN_NAMES = {
-    "expansion.com": "Expansión",
-    "elpais.com": "El País",
-    "elconfidencial.com": "El Confidencial",
     "elfinanciero.com.mx": "El Financiero",
     "portafolio.co": "Portafolio",
     "infobae.com": "Infobae",
     "bloomberglinea.com": "Bloomberg Línea",
-    "gestion.pe": "Gestión",
     "expansion.mx": "Expansión México",
     "larepublica.co": "La República",
-    "df.cl": "Diario Financiero",
 }
 
 
@@ -81,6 +78,7 @@ class Source:
     name: str
     fail_streak: int
     alerted: bool
+    country: str = ""     # код країни видання; порожньо — країну визначаємо за текстом новини
 
 
 class Storage:
@@ -89,6 +87,9 @@ class Storage:
         self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        # Бази, створені до появи країн у джерелах
+        if "country" not in {r["name"] for r in self.conn.execute("PRAGMA table_info(sources)")}:
+            self.conn.execute("ALTER TABLE sources ADD COLUMN country TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self):
@@ -120,21 +121,25 @@ class Storage:
 
     def list_sources(self):
         rows = self.conn.execute("SELECT * FROM sources ORDER BY id").fetchall()
-        return [Source(r["id"], r["url"], r["name"], r["fail_streak"], bool(r["alerted"])) for r in rows]
+        return [self._source(r) for r in rows]
+
+    @staticmethod
+    def _source(r):
+        return Source(r["id"], r["url"], r["name"], r["fail_streak"], bool(r["alerted"]), r["country"])
 
     def get_source(self, source_id):
         r = self.conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
-        return Source(r["id"], r["url"], r["name"], r["fail_streak"], bool(r["alerted"])) if r else None
+        return self._source(r) if r else None
 
     def has_source(self, url):
         return self.conn.execute("SELECT 1 FROM sources WHERE url = ?", (url,)).fetchone() is not None
 
-    def add_source(self, url, name=None):
+    def add_source(self, url, name=None, country=""):
         try:
             with self.conn:
                 self.conn.execute(
-                    "INSERT INTO sources(url, name, added_at) VALUES(?, ?, ?)",
-                    (url, name or fallback_source_name(url), _now_iso()),
+                    "INSERT INTO sources(url, name, added_at, country) VALUES(?, ?, ?, ?)",
+                    (url, name or fallback_source_name(url), _now_iso(), country),
                 )
             return True
         except sqlite3.IntegrityError:
@@ -200,35 +205,60 @@ class Storage:
     # ---------- 💵 Рух курсів ----------
 
     def add_rate(self, country, value, now):
-        """Записує курс, лише якщо він змінився від попереднього запису."""
+        """Записує курс, лише якщо він змінився від попереднього запису.
+        Окремо пам'ятає, відколи дані надходять без перерв: інакше після простою
+        бота тижневий рух виглядав би як добовий."""
+        stamp = now.isoformat(timespec="seconds")
+        seen = self.get(f"rate_seen:{country}")
+        if not seen or now - datetime.fromisoformat(seen["last"]) > RATE_GAP:
+            seen = {"since": stamp}
+        self.set(f"rate_seen:{country}", {"since": seen["since"], "last": stamp})
         row = self.conn.execute(
             "SELECT value FROM rates WHERE country = ? ORDER BY id DESC LIMIT 1", (country,)).fetchone()
         if row and row["value"] == value:
             return
         with self.conn:
             self.conn.execute("INSERT INTO rates(country, value, recorded_at) VALUES(?, ?, ?)",
-                              (country, value, now.isoformat(timespec="seconds")))
+                              (country, value, stamp))
             self.conn.execute("DELETE FROM rates WHERE recorded_at < ?",
                               ((now - timedelta(days=RATE_HISTORY_DAYS)).isoformat(timespec="seconds"),))
 
+    def rate_at(self, country, moment):
+        """Курс, що діяв у момент moment, або None, якщо відтоді була перерва в даних."""
+        seen = self.get(f"rate_seen:{country}")
+        if not seen or datetime.fromisoformat(seen["since"]) > moment:
+            return None
+        row = self.conn.execute(
+            "SELECT value FROM rates WHERE country = ? AND recorded_at <= ? ORDER BY id DESC LIMIT 1",
+            (country, moment.isoformat(timespec="seconds"))).fetchone()
+        return row["value"] if row else None
+
     # ---------- 🔁 Перший запуск / міграція зі старих JSON-файлів v6 ----------
 
-    def bootstrap(self, seed_file, legacy_dir, url_key_fn, title_key_fn):
-        if self.get("bootstrapped"):
-            return
-
-        # Джерела: rss_sources.json з репозиторію (рядки або {"url", "name"})
+    def sync_sources(self, seed_file):
+        """Переносить набір джерел з rss_sources.json у базу, один раз на кожну його версію.
+        Джерела, додані адміном, не чіпає; прибирає лише перелічені в "retired"."""
         try:
             with open(seed_file, "r", encoding="utf-8") as f:
-                seed = json.load(f).get("sources", [])
+                seed = json.load(f)
         except (OSError, ValueError) as e:
             logging.error(f"⚠️ Не вдалося прочитати {seed_file}: {e}")
-            seed = []
-        for item in seed:
-            if isinstance(item, str):
-                self.add_source(item)
-            elif isinstance(item, dict) and item.get("url"):
-                self.add_source(item["url"], item.get("name"))
+            return
+        if self.get("sources_version", 0) >= seed["version"]:
+            return
+        for item in seed["sources"]:
+            if not self.add_source(item["url"], item["name"], item["country"]):
+                with self.conn:
+                    self.conn.execute("UPDATE sources SET country = ? WHERE url = ?", (item["country"], item["url"]))
+        with self.conn:
+            self.conn.executemany("DELETE FROM sources WHERE url = ?", [(url,) for url in seed["retired"]])
+        self.set("sources_version", seed["version"])
+        logging.info(f"📰 Набір джерел оновлено до версії {seed['version']}: {len(self.list_sources())}")
+
+    def bootstrap(self, seed_file, legacy_dir, url_key_fn, title_key_fn):
+        self.sync_sources(seed_file)
+        if self.get("bootstrapped"):
+            return
 
         # Старі JSON-файли v6 (якщо бот запускався з цієї ж папки)
         def read_legacy(name):
@@ -254,9 +284,6 @@ class Storage:
                          item.get("source", ""), item.get("published_at", _now_iso())),
                     )
 
-        interval = read_legacy("bot_interval.json")
-        if interval and interval.get("interval"):
-            self.set("check_interval", int(interval["interval"]))
         pause = read_legacy("bot_pause.json")
         if pause is not None:
             self.set("paused", bool(pause.get("paused", False)))

@@ -1,15 +1,22 @@
 {
+  "version": 2,
   "sources": [
-    {"url": "https://www.expansion.com/rss/economia.xml", "name": "Expansión"},
-    {"url": "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/economia/portada", "name": "El País"},
-    {"url": "https://www.elconfidencial.com/rss/economia.xml", "name": "El Confidencial"},
-    {"url": "https://www.elfinanciero.com.mx/rss/", "name": "El Financiero"},
-    {"url": "https://www.portafolio.co/rss/economia", "name": "Portafolio"},
-    {"url": "https://www.infobae.com/arc/outboundfeeds/rss/category/economia/", "name": "Infobae"},
-    {"url": "https://www.bloomberglinea.com/arc/outboundfeeds/rss/?outputType=xml", "name": "Bloomberg Línea"},
-    {"url": "https://expansion.mx/rss/economia", "name": "Expansión México"},
-    {"url": "https://www.larepublica.co/rss/economia", "name": "La República"},
-    {"url": "https://gestion.pe/arc/outboundfeeds/rss/category/economia/?outputType=xml", "name": "Gestión"},
-    {"url": "https://www.df.cl/noticias/site/list/port/rss.xml", "name": "Diario Financiero"}
+    {"url": "https://www.infobae.com/arc/outboundfeeds/rss/category/economia/", "name": "Infobae", "country": "AR"},
+    {"url": "https://www.lanacion.com.ar/arc/outboundfeeds/rss/category/economia/?outputType=xml", "name": "La Nación", "country": "AR"},
+    {"url": "https://finanzasdigital.com/feed/", "name": "Finanzas Digital", "country": "VE"},
+    {"url": "https://www.elnacional.com/economia/feed/", "name": "El Nacional", "country": "VE"},
+    {"url": "https://www.descifrado.com/feed/", "name": "Descifrado", "country": "VE"},
+    {"url": "https://www.elfinanciero.com.mx/rss/", "name": "El Financiero", "country": "MX"},
+    {"url": "https://expansion.mx/rss/economia", "name": "Expansión México", "country": "MX"},
+    {"url": "https://www.portafolio.co/rss/economia", "name": "Portafolio", "country": "CO"},
+    {"url": "https://www.larepublica.co/rss/economia", "name": "La República", "country": "CO"},
+    {"url": "https://www.bloomberglinea.com/arc/outboundfeeds/rss/?outputType=xml", "name": "Bloomberg Línea", "country": ""}
+  ],
+  "retired": [
+    "https://www.expansion.com/rss/economia.xml",
+    "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/section/economia/portada",
+    "https://www.elconfidencial.com/rss/economia.xml",
+    "https://gestion.pe/arc/outboundfeeds/rss/category/economia/?outputType=xml",
+    "https://www.df.cl/noticias/site/list/port/rss.xml"
   ]
 }

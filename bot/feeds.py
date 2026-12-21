@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import feedparser
 import httpx
 
-from .formatting import clean_text, is_financial_news, normalize_for_match
+from .formatting import clean_text, detect_country, is_money_news, normalize_for_match
 
 FEED_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -21,9 +21,9 @@ FEED_HEADERS = {
 }
 
 FETCH_ATTEMPTS = 2
-ENTRIES_PER_SOURCE = 15    # скільки найсвіжіших новин розглядаємо з кожного джерела
-MAX_POSTS_PER_CYCLE = 5    # запобіжник від "заспамлення" каналу
+ENTRIES_PER_SOURCE = 100   # новина одна на день, тож дивимось усю стрічку за добу
 MAX_PARALLEL_FETCHES = 5
+MAX_DESCRIPTION = 1500
 
 
 def new_http_client():
@@ -127,7 +127,7 @@ class Candidate:
     title: str
     link: str
     description: str
-    image_url: str | None
+    country: str
     published: datetime | None
     url_key: str
     title_key: str
@@ -141,33 +141,8 @@ def entry_datetime(entry):
     return None
 
 
-def extract_image_url(entry):
-    for media in entry.get("media_content", []) or []:
-        if media.get('medium') == 'image' or (media.get('type') or '').startswith('image'):
-            if media.get('url'):
-                return media['url']
-
-    thumbs = entry.get("media_thumbnail") or []
-    if thumbs and thumbs[0].get('url'):
-        return thumbs[0]['url']
-
-    for enclosure in entry.get("enclosures", []) or []:
-        if (enclosure.get('type') or '').startswith('image') and enclosure.get('href'):
-            return enclosure['href']
-
-    for html_chunk in (entry.get('description', ''), (entry.get('content') or [{}])[0].get('value', '')):
-        match = re.search(r'<img[^>]+src="([^">]+)"', html_chunk or '')
-        if match:
-            return match.group(1)
-
-    image = entry.get('image')
-    if isinstance(image, dict) and image.get('href'):
-        return image['href']
-    return None
-
-
 def build_candidates(source, entries, is_published, max_age_hours, now=None):
-    """Нові фінансові новини одного джерела, найсвіжіші першими."""
+    """Нові новини про гроші в наших країнах з одного джерела, найсвіжіші першими."""
     now = now or datetime.now(timezone.utc)
     oldest_allowed = now - timedelta(hours=max_age_hours)
     result = []
@@ -175,7 +150,7 @@ def build_candidates(source, entries, is_published, max_age_hours, now=None):
     for entry in entries[:ENTRIES_PER_SOURCE]:
         link = entry.get('link', '')
         title = clean_text(entry.get('title', ''))
-        description = entry.get('description', entry.get('summary', ''))
+        description = clean_text(entry.get('description', entry.get('summary', '')))
         if not link or not title:
             continue
         published = entry_datetime(entry)
@@ -184,40 +159,11 @@ def build_candidates(source, entries, is_published, max_age_hours, now=None):
         u_key, t_key = normalize_url(link), title_key(title)
         if u_key in seen or is_published(u_key, t_key):
             continue
-        if not is_financial_news(title, clean_text(description)):
+        country = detect_country(title, description, source.country) if is_money_news(title) else None
+        if not country:
             continue
         seen.add(u_key)
-        result.append(Candidate(source.id, source.name, title, link, description,
-                                extract_image_url(entry), published, u_key, t_key))
+        result.append(Candidate(source.id, source.name, title, link, description[:MAX_DESCRIPTION],
+                                country, published, u_key, t_key))
     result.sort(key=lambda c: c.published or now, reverse=True)
     return result
-
-
-def select_round_robin(per_source, limit=MAX_POSTS_PER_CYCLE):
-    """По одній найсвіжішій новині з кожного джерела по колу, поки не набереться limit.
-    Раніше джерела обходились по порядку, і перші в списку забирали весь ліміт.
-    Результат — від старішої до новішої, щоб у каналі був природний порядок."""
-    far_past = datetime.min.replace(tzinfo=timezone.utc)
-    queues = [list(items) for items in per_source if items]
-    picked = []
-    seen_titles = set()
-    while queues and len(picked) < limit:
-        # Кожне коло починаємо з джерела, у якого найсвіжіша новина: інакше при
-        # 11 джерелах і ліміті 5 завжди вигравали б перші 5 джерел у списку
-        queues.sort(key=lambda q: q[0].published or far_past, reverse=True)
-        for queue in list(queues):
-            if len(picked) >= limit:
-                break
-            while queue:
-                candidate = queue.pop(0)
-                # Одна й та сама новина у двох джерелах — беремо лише раз
-                if candidate.title_key and candidate.title_key in seen_titles:
-                    continue
-                if candidate.title_key:
-                    seen_titles.add(candidate.title_key)
-                picked.append(candidate)
-                break
-            if not queue:
-                queues.remove(queue)
-    picked.sort(key=lambda c: c.published or far_past)
-    return picked

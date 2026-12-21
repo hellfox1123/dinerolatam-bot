@@ -21,6 +21,7 @@ class FakeBot:
         if self.fail:
             raise TelegramError("x")
         self.sent.append((chat, text))
+        return SimpleNamespace(message_id=len(self.sent))
 
     def to(self, chat):
         return [text for target, text in self.sent if target == chat]

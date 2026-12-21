@@ -1,11 +1,9 @@
-# 🎯 Емодзі, хештеги, фільтр фінансових новин і форматування поста
+# 🎯 Відбір новин про гроші, визначення країни та очищення тексту
 
 import html
 import re
 import unicodedata
 from functools import lru_cache
-
-CAPTION_HARD_LIMIT = 1024
 
 
 # ============================================================
@@ -35,89 +33,67 @@ def contains_any(normalized_text, words):
 
 
 # ============================================================
-# 🎯 ЕМОДЗІ ТА ХЕШТЕГИ
+# 💼 НОВИНИ ПРО ГРОШІ
+#     Дивимось лише на заголовок: в описі слово "precio" трапляється майже всюди.
 # ============================================================
 
-_EMOJI_RULES = [
-    (("dólar", "euro", "peso", "moneda", "divisa", "tipo de cambio"), "💵"),
-    (("bolsa", "acción", "inversión", "mercado"), "📈"),
-    (("inflación", "ipc", "precio", "economía"), "📊"),
-    (("banco", "crédito", "préstamo", "hipoteca"), "🏦"),
-    (("petróleo", "energía", "gas", "gasolina", "combustible"), "⛽"),
-    (("bitcoin", "cripto", "criptomoneda", "ethereum", "crypto"), "₿"),
-    (("vivienda", "inmobiliaria", "alquiler"), "🏠"),
-    (("impuesto", "hacienda", "salario"), "💰"),
-    (("fintech", "tecnología", "digital"), "📱"),
-    (("empresa", "compañía", "negocio"), "🏢"),
-]
+_MONEY_WORDS = (
+    "dólar", "tipo de cambio", "tasa de cambio", "peso", "bolívar", "divisa", "remesa", "cepo",
+    "inflación", "precio", "tarifa", "canasta básica", "costo de vida",
+    "salario", "sueldo", "aguinaldo", "bono", "pensión", "pensionado", "jubilación", "jubilado", "subsidio",
+    "impuesto", "iva", "arancel", "reforma tributaria", "reforma fiscal",
+    "tasa", "crédito", "préstamo", "hipoteca", "alquiler", "ahorro", "ahorrar", "deuda", "efectivo",
+    "banco central", "bcv", "bcra", "banxico", "banrep", "banco de la república", "reservas",
+    "usdt", "criptomoneda", "cripto", "bitcoin", "billetera", "transferencia", "gasolina", "combustible",
+)
 
-_HASHTAG_RULES = [
-    (("dólar", "euro", "peso", "moneda", "divisa"), ["#Dólar", "#Divisas", "#LatAm"]),
-    (("inflación", "ipc", "precio"), ["#Inflación", "#Precios"]),
-    (("bolsa", "acción", "inversión"), ["#Bolsa", "#Inversiones"]),
-    (("banco", "crédito", "préstamo"), ["#Banca", "#Créditos"]),
-    (("petróleo", "energía", "gas"), ["#Energía", "#Petróleo"]),
-    (("bitcoin", "cripto", "criptomoneda", "ethereum"), ["#Cripto", "#Bitcoin"]),
-]
-
-_COUNTRY_TAGS = [
-    (("méxico", "mexicano", "mexicana"), "#México"),
-    (("colombia", "colombiano", "colombiana"), "#Colombia"),
-    (("argentina", "argentino"), "#Argentina"),
-    (("chile", "chileno", "chilena"), "#Chile"),
-    (("perú", "peruano", "peruana"), "#Perú"),
-    (("brasil", "brasileño", "brasileña"), "#Brasil"),
-    (("españa", "español", "española"), "#España"),
-]
+# Щоденні котирування вже є в картці, решта — клікбейт про гроші
+_UNWANTED = re.compile(
+    r"\bdolar(?: \w+)? hoy\b|\bprecio (?:de el |del )(?:dolar|euro)\b|\btasa de cambio bcv\b|\ba cuanto\b"
+    r"|\bhoroscopo|\bloteria|\bquiniela|\bmelate\b|\bbaloto\b|\breceta")
 
 
-def get_emoji_for_news(title, description):
-    text = normalize_for_match(f"{title} {description}")
-    for words, emoji in _EMOJI_RULES:
-        if contains_any(text, words):
-            return emoji
-    return "📰"
-
-
-def get_hashtags_for_news(title, description):
-    text = normalize_for_match(f"{title} {description}")
-    hashtags = ["#Economía"]
-    for words, tags in _HASHTAG_RULES:
-        if contains_any(text, words):
-            hashtags.extend(tags)
-    country = next((tag for words, tag in _COUNTRY_TAGS if contains_any(text, words)), None)
-
-    # Прибираємо дублікати, зберігаючи порядок; тег країни не відрізається лімітом
-    unique = list(dict.fromkeys(hashtags))
-    if country:
-        return " ".join(unique[:5] + [country])
-    return " ".join(unique[:6])
+def is_money_news(title):
+    text = normalize_for_match(title)
+    return contains_any(text, _MONEY_WORDS) and not _UNWANTED.search(text)
 
 
 # ============================================================
-# 💼 ФІЛЬТР ФІНАНСОВИХ НОВИН
+# 🌎 КРАЇНА НОВИНИ
 # ============================================================
 
-_FINANCIAL_KEYWORDS = (
-    "economía", "económico", "económica", "finanzas", "financiero", "financiera",
-    "inversión", "inversor", "bolsa", "mercado",
-    "dólar", "peso", "euro", "divisa", "tipo de cambio",
-    "inflación", "ipc", "precio", "canasta básica",
-    "tasa", "tasa de interés", "tipo de interés", "banco central", "reserva federal", "fmi",
-    "cripto", "criptomoneda", "bitcoin", "ethereum", "acción", "ahorro", "crédito", "deuda",
-    "pib", "recesión", "desempleo", "empleo", "salario", "sueldo",
-    "impuesto", "hacienda", "presupuesto", "arancel", "comercio exterior",
-    "exportación", "importación", "vivienda", "hipoteca", "alquiler",
-    "petróleo", "commodity", "materia prima",
+_COUNTRY_WORDS = {
+    "AR": ("argentina", "argentino", "bcra", "indec", "anses", "milei", "caputo"),
+    "VE": ("venezuela", "venezolano", "venezolana", "bcv", "bolívar", "caracas"),
+    "MX": ("méxico", "mexicano", "mexicana", "banxico", "infonavit", "sheinbaum"),
+    "CO": ("colombia", "colombiano", "colombiana", "banrep", "banco de la república", "minhacienda", "dian"),
+}
+_FOREIGN_WORDS = (
+    "banco central europeo", "bce", "europa", "españa", "francia", "alemania", "reino unido", "japón", "china",
+    "rusia", "ucrania", "chile", "perú", "brasil", "ecuador", "bolivia", "uruguay", "paraguay", "panamá", "cuba",
 )
 
 
-def is_financial_news(title, description):
-    return contains_any(normalize_for_match(f"{title} {description}"), _FINANCIAL_KEYWORDS)
+def detect_country(title, description, source_country=""):
+    """Код країни або None. Одна країна в заголовку важливіша за країну видання;
+    новини про інші країни та про кілька відразу пропускаємо."""
+    text = normalize_for_match(title)
+    named = [code for code, words in _COUNTRY_WORDS.items() if contains_any(text, words)]
+    if len(named) == 1:
+        return named[0]
+    if named:
+        return source_country if source_country in named else None
+    if contains_any(text, _FOREIGN_WORDS):
+        return None
+    if source_country:
+        return source_country
+    text = normalize_for_match(description)
+    named = [code for code, words in _COUNTRY_WORDS.items() if contains_any(text, words)]
+    return named[0] if len(named) == 1 else None
 
 
 # ============================================================
-# ✂️ ОЧИЩЕННЯ, ОБРІЗАННЯ ТА ФОРМАТУВАННЯ
+# ✂️ ОЧИЩЕННЯ ТА ЕКРАНУВАННЯ
 # ============================================================
 
 def escape_html(text):
@@ -138,68 +114,5 @@ def clean_text(raw):
     return re.sub(r'\s+', ' ', html.unescape(no_tags)).strip()
 
 
-def smart_truncate(text, limit):
-    """Обрізає текст по кінцю речення (крапка/знак оклику/знак питання),
-    а не посеред слова чи фрази. Якщо в межах ліміту немає межі речення —
-    обрізає по останньому пробілу."""
-    text = re.sub(r'\s+', ' ', (text or '').strip())
-    if len(text) <= limit:
-        return text
-
-    cut = text[:limit]
-
-    best_end = max(cut.rfind(marker) for marker in ('. ', '! ', '? '))
-
-    # Використовуємо межу речення, тільки якщо вона не занадто рано обрізає текст
-    if best_end > limit * 0.4:
-        return cut[:best_end + 1].strip()
-
-    last_space = cut.rfind(' ')
-    if last_space > 0:
-        cut = cut[:last_space]
-    return cut.rstrip(" ,;:-") + "…"
-
-
 def channel_line(channel_link, channel_name):
     return f'📢 Fuente: <a href="{escape_attr(channel_link)}">{escape_html(channel_name)}</a>'
-
-
-def format_post(title, link, description, source_name, channel_link, channel_name, max_desc_chars=600):
-    """Формує HTML-підпис поста:
-      <емодзі> <жирний заголовок>
-
-      <опис, обрізаний по реченню>
-
-      🔗 Detalles: <посилання на статтю>
-
-      📢 Fuente: <посилання на власний канал>
-
-      <хештеги>
-    """
-    clean_title = clean_text(title)
-    clean_desc = clean_text(description)
-
-    emoji = get_emoji_for_news(clean_title, clean_desc)
-    hashtags = get_hashtags_for_news(clean_title, clean_desc)
-
-    title_html = f"{emoji} <b>{escape_html(clean_title)}</b>"
-    details_html = f'🔗 Detalles: <a href="{escape_attr(link)}">{escape_html(source_name)}</a>'
-    channel_html = channel_line(channel_link, channel_name)
-
-    # Telegram рахує ліміт caption (1024) по видимому тексту, без HTML-тегів.
-    # Тому бюджет опису рахуємо від видимої довжини решти частин поста.
-    visible_fixed = (
-        len(f"{emoji} {clean_title}")
-        + len(f"🔗 Detalles: {source_name}")
-        + len(f"📢 Fuente: {channel_name}")
-        + len(hashtags)
-        + len("\n\n") * 4
-    )
-    budget = min(max_desc_chars, max(150, CAPTION_HARD_LIMIT - visible_fixed - 20))
-
-    parts = [title_html]
-    desc_final = smart_truncate(clean_desc, budget)
-    if desc_final:
-        parts.append(escape_html(desc_final))
-    parts.extend([details_html, channel_html, hashtags])
-    return "\n\n".join(parts)

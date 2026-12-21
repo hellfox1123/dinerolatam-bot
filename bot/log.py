@@ -42,4 +42,5 @@ def setup_logging(secrets=(), log_file=None):
 
     # httpx на рівні INFO логує кожен URL запиту — разом із токеном і щосекундним polling
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)   # HTTP-клієнт усередині anthropic
     logging.getLogger("apscheduler").setLevel(logging.WARNING)

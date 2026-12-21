@@ -12,18 +12,17 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
 from .alerts import (THRESHOLD_MAX, THRESHOLD_MIN, alerts_enabled, set_threshold, threshold)
-from .core import (NO_PREVIEW, parse_hhmm, publish_rates_card, publish_text, rate_base, run_news_check,
-                   schedule_daily_rates, schedule_news_job, svc, verify_sources_report)
+from .core import (NO_PREVIEW, parse_hhmm, publish_rates_card, publish_text, rate_base,
+                   schedule_daily_rates, svc, verify_sources_report)
 from .feeds import validate_rss_url
 from .formatting import escape_html
 from .market import COUNTRIES, build_inflation_post, build_rates_post, money
+from .news import countries_in_turn, news_today, prepare_news, publish_news, schedule_news
+from .summary import build_summary, publish_summary, schedule_summary
 
-INTERVAL_CHOICES = {600: "10 хв", 1800: "30 хв", 3600: "1 год",
-                    10800: "3 год", 21600: "6 год", 43200: "12 год"}
 
-
-def _fmt_interval(seconds):
-    return f"{seconds // 3600} год {(seconds % 3600) // 60} хв"
+def _at(enabled, time):
+    return time if enabled else "вимкнено"
 
 
 def _short(name, limit=28):
@@ -47,18 +46,19 @@ def screen_menu(s):
         f"📊 Стан: {'⏸ На паузі' if s.paused else '✅ Працює'}\n"
         f"📰 Джерел: {len(s.db.list_sources())}\n"
         f"✅ Опубліковано: {s.db.get('posts_published', 0)}\n"
-        f"⏱ Інтервал: {_fmt_interval(s.interval)}\n"
-        f"🗓 Щоденні курси: {s.daily_rates_time if s.daily_rates_enabled else 'вимкнено'}\n\n"
+        f"💵 Картка: {_at(s.daily_rates_enabled, s.daily_rates_time)} · "
+        f"📰 Новина: {_at(s.news_enabled, s.news_time)} · "
+        f"🌙 Підсумок: {_at(s.summary_enabled, s.summary_time)} ({s.cfg.timezone})\n\n"
         f"Обери розділ кнопкою нижче 👇"
     )
     pause = ("▶️ Відновити", "pause_toggle") if s.paused else ("⏸ Пауза", "pause_toggle")
     return text, _kb([
-        [("📊 Статистика", "stats"), ("📰 Джерела", "sources")],
-        [("⏱ Інтервал", "interval"), pause],
-        [("🔄 Перевірити зараз", "check_now"), ("🕵️ Перевірити джерела", "verify_sources")],
-        [("💵 Курси", "rates"), ("📈 Інфляція", "inflation")],
-        [("🔔 Алерти", "alerts")],
-        [("📰 Останні новини", "latest"), ("❓ Довідка", "help")],
+        [("💵 Курси", "rates"), ("🔔 Алерти", "alerts")],
+        [("📰 Новина дня", "news"), ("🌙 Підсумок дня", "summary")],
+        [("📡 Джерела", "sources"), ("🕵️ Перевірити джерела", "verify_sources")],
+        [("📈 Інфляція", "inflation"), ("🗂 Останні новини", "latest")],
+        [("📊 Статистика", "stats"), pause],
+        [("❓ Довідка", "help")],
     ])
 
 
@@ -66,9 +66,8 @@ def screen_stats(s):
     posts, errors = s.db.get("posts_published", 0), s.db.get("errors", 0)
     total = posts + errors
     efficiency = f"{posts / total * 100:.1f}%" if total else "Немає даних"
-    last_check = s.db.get("last_check")
-    last_check_text = (datetime.fromisoformat(last_check).astimezone().strftime('%Y-%m-%d %H:%M:%S')
-                       if last_check else "Ніколи")
+    last = s.db.get("news_last")
+    last_news = f"{last['at'][:16].replace('T', ' ')} UTC ({last['country']})" if last else "ще не було"
     since = s.db.get("stats_since", "")[:10]
     uptime = str(datetime.now(timezone.utc) - s.started_at).split('.')[0]
     text = (
@@ -76,11 +75,10 @@ def screen_stats(s):
         f"📰 Опубліковано постів: {posts}\n"
         f"❌ Помилок: {errors}\n"
         f"📅 Рахуємо з: {since}\n"
-        f"⏱ Остання перевірка: {last_check_text}\n"
+        f"📰 Остання новина: {last_news}\n"
         f"🕐 Час роботи з останнього запуску: {uptime}\n"
         f"💾 Новин в історії: {s.db.history_count()}\n"
-        f"📡 Активних джерел: {len(s.db.list_sources())}\n"
-        f"⏱ Інтервал перевірки: {_fmt_interval(s.interval)}\n\n"
+        f"📡 Активних джерел: {len(s.db.list_sources())}\n\n"
         f"Ефективність: {efficiency} успішних публікацій"
     )
     return text, _kb([BACK])
@@ -94,7 +92,7 @@ def screen_sources(s):
         lines = [f"📰 <b>RSS джерела ({len(sources)})</b>", ""]
         for i, src in enumerate(sources, 1):
             warn = f" ⚠️ {src.fail_streak} невдач поспіль" if src.fail_streak else ""
-            lines.append(f"{i}. {escape_html(src.name)}{warn}")
+            lines.append(f"{i}. {src.country or '🌎'} {escape_html(src.name)}{warn}")
             lines.append(f"    <code>{escape_html(src.url)}</code>")
         lines.append("")
         lines.append("Натисни на джерело нижче, щоб видалити його, або додай нове.")
@@ -105,15 +103,36 @@ def screen_sources(s):
     return text, _kb(rows)
 
 
-def screen_interval(s, note=""):
+def screen_news(s, note=""):
+    turn = countries_in_turn(s.db)[0]
+    today = "вже вийшла" if news_today(s.db, datetime.now(timezone.utc)) else "ще не виходила"
     text = (
-        f"{note}⏱ <b>Інтервал перевірки новин</b>\n\n"
-        f"Поточний: {_fmt_interval(s.interval)}\n\n"
-        f"Обери новий інтервал кнопкою нижче або командою /setinterval [години].\n"
-        f"Наступна перевірка буде через обраний інтервал від моменту зміни."
+        f"{note}📰 <b>Новина дня</b>\n\n"
+        f"Одна новина про гроші на день, країни чергуються. Текст пише Claude за заголовком і описом із RSS.\n\n"
+        f"🗓 Автопублікація: {_at(s.news_enabled, s.news_time)} ({s.cfg.timezone})\n"
+        f"Сьогодні: {today}\n"
+        f"Наступна в черзі: {turn.flag} {turn.name}\n"
+        f"Claude: {'✅ ключ задано' if s.llm else '❌ немає ANTHROPIC_API_KEY, виходитиме лише заголовок'}\n\n"
+        f"Змінити час: /setnewstime ГГ:ХХ"
     )
-    items = [(label, f"int_set:{sec}") for sec, label in INTERVAL_CHOICES.items()]
-    return text, _kb([items[0:2], items[2:4], items[4:6], BACK])
+    toggle = "🗓 Вимкнути новину дня" if s.news_enabled else "🗓 Увімкнути новину дня"
+    return text, _kb([[("👁 Підготувати і показати", "news_preview")], [(toggle, "news_toggle")], BACK])
+
+
+def screen_summary(s, note=""):
+    text = (
+        f"{note}🌙 <b>Підсумок дня</b>\n\n"
+        f"Чотири курси, зміна за добу і посилання на новину дня.\n\n"
+        f"🗓 Автопублікація: {_at(s.summary_enabled, s.summary_time)} ({s.cfg.timezone})\n"
+        f"Змінити час: /setsummarytime ГГ:ХХ"
+    )
+    toggle = "🗓 Вимкнути підсумок" if s.summary_enabled else "🗓 Увімкнути підсумок"
+    return text, _kb([
+        [("👁 Попередній перегляд", "summary_preview")],
+        [("📢 Опублікувати в канал зараз", "summary_publish")],
+        [(toggle, "summary_toggle")],
+        BACK,
+    ])
 
 
 def screen_latest(s):
@@ -176,17 +195,17 @@ HELP_TEXT = (
     "Керування ботом — через кнопки в меню (/menu або /start).\n\n"
     "<b>Розділи меню:</b>\n"
     "📊 Статистика — лічильники постів/помилок\n"
-    "📰 Джерела — перегляд, додавання, видалення RSS-джерел\n"
-    "⏱ Інтервал — як часто бот перевіряє новини\n"
+    "📡 Джерела — перегляд, додавання, видалення RSS-джерел\n"
     "⏸️/▶️ Пауза/Відновити — зупинити чи відновити всі автопублікації\n"
-    "🔄 Перевірити зараз — примусова перевірка новин негайно\n"
+    "📰 Новина дня — одна новина на день, країни по черзі: перегляд і публікація\n"
+    "🌙 Підсумок дня — вечірній пост зі змінами курсів\n"
     "🕵️ Перевірити джерела — скільки новин реально віддає кожне джерело\n"
     "💵 Курси — перегляд/публікація курсів, щоденний автопост\n"
     "📈 Інфляція — перегляд/публікація інфляції по країнах\n"
     "🔔 Алерти — пости при помітному русі курсу, пороги\n"
-    "📰 Останні новини — що вже опубліковано\n\n"
-    "<b>Команди:</b> /stats /sources /addsource /latest /check /verifysources "
-    "/rates /inflation /pause /resume /setinterval [год] /setratestime ГГ:ХХ "
+    "🗂 Останні новини — що вже опубліковано\n\n"
+    "<b>Команди:</b> /stats /sources /addsource /latest /news /summary /verifysources "
+    "/rates /inflation /pause /resume /setratestime ГГ:ХХ /setnewstime ГГ:ХХ /setsummarytime ГГ:ХХ "
     "/alerts /setalert [країна] [відсоток] "
     "/clearstats /ping /restart /cancel"
 )
@@ -196,8 +215,10 @@ ADD_SOURCE_PROMPT = (
     "➕ <b>Додавання нового RSS джерела</b>\n\n"
     "Надішли URL RSS feed повідомленням у чат.\n\n"
     "<b>Приклади:</b>\n"
-    "<code>https://www.expansion.com/rss/economia.xml</code>\n"
+    "<code>https://www.portafolio.co/rss/economia</code>\n"
     "<code>https://example.com/feed/</code>\n\n"
+    "Беру лише новини про гроші в Аргентині, Венесуелі, Мексиці та Колумбії; "
+    "країну визначаю за текстом новини.\n\n"
     "⚠️ Я перевірю посилання перед додаванням. Щоб скасувати — /cancel."
 )
 
@@ -236,17 +257,34 @@ async def send_new(update, text, keyboard=None):
 # 🎬 ДІЇ (спільні для кнопок і команд)
 # ============================================================
 
-async def act_check_now(update, context):
+async def act_news_preview(update, context):
     s = svc(context)
-    if s.paused:
-        await show(update, "⚠️ Бот на паузі! Спочатку віднови роботу.", _kb([BACK]))
+    if s.news_lock.locked():
+        await send_new(update, "⏳ Новина вже готується, зачекай хвилину.")
         return
-    progress = await show(update, "🔄 Перевіряю джерела...")
-    posts = await run_news_check(context.application)
-    if posts is None:
-        await update_progress(progress, "⏳ Перевірка вже виконується, зачекай кілька хвилин.", _kb([BACK]))
-    else:
-        await update_progress(progress, f"✅ Перевірку завершено.\n📰 Опубліковано: {posts}", _kb([BACK]))
+    async with s.news_lock:
+        await send_new(update, "✍️ Збираю новини й готую текст...")
+        s.news_draft = await prepare_news(context.bot, s)
+        post = s.news_draft
+    if post is None:
+        await send_new(update, "📭 Вартої новини зараз немає.", _kb([BACK]))
+        return
+    if post.problem:
+        await send_new(update, f"⚠️ Без переказу: {escape_html(post.problem)}.")
+    await send_new(update, post.text, _kb([[("📢 Опублікувати в канал", "news_publish")],
+                                           [("🔄 Підготувати ще раз", "news_preview")], BACK]))
+
+
+async def act_news_publish(update, context):
+    """Публікує саме той текст, який показав попередній перегляд."""
+    s = svc(context)
+    async with s.news_lock:
+        if s.news_draft is None:
+            await send_new(update, "ℹ️ Цю новину вже опубліковано або вона застаріла. Підготуй нову.", _kb([BACK]))
+            return
+        ok = await publish_news(context.bot, s, s.news_draft)
+    await send_new(update, "✅ Опубліковано в канал!" if ok else "⚠️ Не вдалося опублікувати. Спробуй пізніше.",
+                   _kb([BACK]))
 
 
 async def act_verify_sources(update, context):
@@ -262,21 +300,17 @@ async def act_set_paused(update, context, paused):
     await show(update, note + text, kb)
 
 
-async def act_set_interval(update, context, seconds):
-    s = svc(context)
-    s.db.set("check_interval", seconds)
-    schedule_news_job(context.application, first=seconds)
-    await show(update, *screen_interval(s, "✅ Інтервал оновлено!\n\n"))
-
-
 async def act_preview(update, context, kind):
     s = svc(context)
-    builder = build_rates_post if kind == "rates" else build_inflation_post
-    post = await builder(s.http, s.cfg.channel_link, s.cfg.channel_name)
+    if kind == "summary":
+        post, _ = await build_summary(s)
+    else:
+        builder = build_rates_post if kind == "rates" else build_inflation_post
+        post = await builder(s.http, s.cfg.channel_link, s.cfg.channel_name)
     if not post:
         await send_new(update, "⚠️ Не вдалося отримати дані зараз. Спробуй пізніше.")
         return
-    publish = "rates_publish" if kind == "rates" else "infl_publish"
+    publish = {"rates": "rates_publish", "inflation": "infl_publish", "summary": "summary_publish"}[kind]
     await send_new(update, post, _kb([[("📢 Опублікувати в канал", publish)], BACK]))
 
 
@@ -284,6 +318,8 @@ async def act_publish(update, context, kind):
     s = svc(context)
     if kind == "rates":
         ok, _ = await publish_rates_card(context.bot, s)
+    elif kind == "summary":
+        ok = await publish_summary(context.bot, s)
     else:
         post = await build_inflation_post(s.http, s.cfg.channel_link, s.cfg.channel_name)
         ok = bool(post) and await publish_text(context.bot, s, post)
@@ -324,7 +360,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     simple_screens = {
         "menu": screen_menu, "stats": screen_stats, "sources": screen_sources,
-        "interval": screen_interval, "latest": screen_latest,
+        "news": screen_news, "summary": screen_summary, "latest": screen_latest,
         "rates": screen_rates, "inflation": screen_inflation, "alerts": screen_alerts,
     }
     if action in simple_screens:
@@ -346,12 +382,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "src_delc" and arg.isdigit():
         s.db.remove_source(int(arg))
         await show(update, *screen_sources(s))
-    elif action == "int_set" and arg.isdigit() and int(arg) in INTERVAL_CHOICES:
-        await act_set_interval(update, context, int(arg))
     elif action == "pause_toggle":
         await act_set_paused(update, context, not s.paused)
-    elif action == "check_now":
-        await act_check_now(update, context)
+    elif action == "news_preview":
+        await act_news_preview(update, context)
+    elif action == "news_publish":
+        await act_news_publish(update, context)
+    elif action == "news_toggle":
+        s.db.set("news_enabled", not s.news_enabled)
+        schedule_news(context.application)
+        await show(update, *screen_news(s))
+    elif action == "summary_preview":
+        await act_preview(update, context, "summary")
+    elif action == "summary_publish":
+        await act_publish(update, context, "summary")
+    elif action == "summary_toggle":
+        s.db.set("summary_enabled", not s.summary_enabled)
+        schedule_summary(context.application)
+        await show(update, *screen_summary(s))
     elif action == "verify_sources":
         await act_verify_sources(update, context)
     elif action == "rates_preview":
@@ -416,10 +464,6 @@ async def cmd_resume(update, context):
         await act_set_paused(update, context, False)
 
 
-async def cmd_check(update, context):
-    await act_check_now(update, context)
-
-
 async def cmd_verify(update, context):
     await act_verify_sources(update, context)
 
@@ -432,31 +476,18 @@ async def cmd_inflation(update, context):
     await act_preview(update, context, "inflation")
 
 
-async def cmd_setinterval(update, context):
-    try:
-        hours = float(context.args[0].replace(",", "."))
-    except (IndexError, ValueError):
-        await show(update, "❌ Використовуй: /setinterval [години], напр. /setinterval 1 або /setinterval 0.5")
-        return
-    seconds = int(hours * 3600)
-    if seconds < 600:
-        await show(update, "❌ Мінімум: 10 хв (0.17 год)")
-    elif seconds > 86400:
-        await show(update, "❌ Максимум: 24 год")
-    else:
-        await act_set_interval(update, context, seconds)
-
-
-async def cmd_setratestime(update, context):
-    hhmm = parse_hhmm(context.args[0]) if context.args else None
-    if not hhmm:
-        await show(update, "❌ Використовуй: /setratestime ГГ:ХХ, напр. /setratestime 09:00")
-        return
-    s = svc(context)
-    s.db.set("daily_rates_time", f"{hhmm[0]:02d}:{hhmm[1]:02d}")
-    s.db.set("daily_rates_enabled", True)
-    schedule_daily_rates(context.application)
-    await show(update, *screen_rates(s, "✅ Час щоденного поста оновлено!\n\n"))
+def _time_command(name, setting, schedule, screen):
+    async def handler(update, context):
+        hhmm = parse_hhmm(context.args[0]) if context.args else None
+        if not hhmm:
+            await show(update, f"❌ Використовуй: /{name} ГГ:ХХ, напр. /{name} 09:00")
+            return
+        s = svc(context)
+        s.db.set(f"{setting}_time", f"{hhmm[0]:02d}:{hhmm[1]:02d}")
+        s.db.set(f"{setting}_enabled", True)
+        schedule(context.application)
+        await show(update, *screen(s, "✅ Час оновлено!\n\n"))
+    return handler
 
 
 async def cmd_setalert(update, context):
@@ -508,7 +539,8 @@ def register_handlers(app: Application, admin_id):
         "status": _screen_command(screen_stats),
         "sources": _screen_command(screen_sources),
         "removesource": _screen_command(screen_sources),
-        "getinterval": _screen_command(screen_interval),
+        "news": _screen_command(screen_news),
+        "summary": _screen_command(screen_summary),
         "latest": _screen_command(screen_latest),
         "help": cmd_help,
         "ping": cmd_ping,
@@ -516,12 +548,12 @@ def register_handlers(app: Application, admin_id):
         "cancel": cmd_cancel,
         "pause": cmd_pause,
         "resume": cmd_resume,
-        "check": cmd_check,
         "verifysources": cmd_verify,
         "rates": cmd_rates,
         "inflation": cmd_inflation,
-        "setinterval": cmd_setinterval,
-        "setratestime": cmd_setratestime,
+        "setratestime": _time_command("setratestime", "daily_rates", schedule_daily_rates, screen_rates),
+        "setnewstime": _time_command("setnewstime", "news", schedule_news, screen_news),
+        "setsummarytime": _time_command("setsummarytime", "summary", schedule_summary, screen_summary),
         "alerts": _screen_command(screen_alerts),
         "setalert": cmd_setalert,
         "clearstats": cmd_clearstats,
